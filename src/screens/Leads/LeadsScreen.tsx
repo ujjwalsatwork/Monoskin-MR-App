@@ -2,7 +2,7 @@ import React, { useState, useCallback } from 'react';
 import {
   View, Text, StyleSheet, FlatList,
   TouchableOpacity, TextInput, Platform, ActivityIndicator,
-  RefreshControl,
+  RefreshControl, Alert,
 } from 'react-native';
 import { useSelector, useDispatch } from 'react-redux';
 import { RootState, AppDispatch } from '@/redux/store';
@@ -25,10 +25,16 @@ import {
   retryLeadDraft,
   selectDraftsSyncing,
   selectLastSyncSummary,
+  selectDraftOwnerId,
   selectLeadDrafts,
   syncLeadDrafts,
   syncSummaryConsumed,
 } from '@/redux/slices/leadDraftSlice';
+import {
+  LeadFormSnapshot,
+  clearLeadForm,
+  listUnfinishedNewLeads,
+} from '@/services/leadFormAutosave';
 
 type NavProp = NativeStackNavigationProp<AppStackParamList>;
 
@@ -299,6 +305,14 @@ const LeadsScreen = () => {
   const drafts = useSelector(selectLeadDrafts);
   const draftsSyncing = useSelector(selectDraftsSyncing);
   const lastSyncSummary = useSelector(selectLastSyncSummary);
+  const ownerId = useSelector(selectDraftOwnerId);
+
+  // A lead the MR was typing when Android killed the app (or that they left
+  // mid-way): offered back here, so it is never silently lost.
+  const [unfinished, setUnfinished] = useState<LeadFormSnapshot[]>([]);
+  const loadUnfinished = useCallback(async () => {
+    setUnfinished(await listUnfinishedNewLeads(ownerId));
+  }, [ownerId]);
 
   const fetchLeads = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
@@ -322,8 +336,31 @@ const LeadsScreen = () => {
       // regained signal, and it is where they come to check on a queued lead —
       // so try to drain the queue before they have to ask for it.
       dispatch(syncLeadDrafts());
-    }, [fetchLeads, currentUserId, dispatch])
+      loadUnfinished();
+    }, [fetchLeads, currentUserId, dispatch, loadUnfinished])
   );
+
+  const visibleUnfinished = unfinished.filter(u =>
+    activeTab === 'Doctors' ? u.leadType === 'doctor' : u.leadType === 'pharmacy'
+  );
+
+  const discardUnfinished = async (snap: LeadFormSnapshot) => {
+    await clearLeadForm(ownerId, snap.formKey);
+    loadUnfinished();
+  };
+
+  // Discarding throws away what the MR typed and cannot be undone, so ask first.
+  const confirmDiscard = (name: string, onConfirm: () => void) => {
+    Alert.alert(
+      'Discard lead?',
+      `Are you sure you want to discard "${name}"? The details you entered will be permanently deleted.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Discard', style: 'destructive', onPress: onConfirm },
+      ],
+      { cancelable: true },
+    );
+  };
 
   // Drafts for the tab being viewed. A doctor lead queued from the Doctors tab
   // must not surface under Pharmacies.
@@ -364,6 +401,34 @@ const LeadsScreen = () => {
         </TouchableOpacity>
       )}
 
+      {visibleUnfinished.map(snap => (
+        <View key={snap.formKey} style={[styles.draftCard, styles.draftCardPending, styles.unfinishedCard]}>
+          <View style={styles.draftTop}>
+            <View style={styles.draftTextBlock}>
+              <Text style={styles.draftName} numberOfLines={1}>{snap.displayName}</Text>
+              <Text style={styles.draftStatus} numberOfLines={2}>
+                {`Unfinished — not saved yet · last edited ${formatSavedAt(snap.savedAt)}`}
+              </Text>
+            </View>
+          </View>
+          <View style={styles.draftActions}>
+            <TouchableOpacity
+              style={styles.draftAction}
+              onPress={() =>
+                snap.leadType === 'pharmacy'
+                  ? navigation.navigate('AddPharmacyLead')
+                  : navigation.navigate('AddDoctorLead')
+              }
+            >
+              <Text style={styles.draftActionText}>Continue</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.draftAction} onPress={() => confirmDiscard(snap.displayName, () => discardUnfinished(snap))}>
+              <Text style={[styles.draftActionText, styles.draftDiscard]}>Discard</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ))}
+
       {visibleDrafts.length > 0 && (
         <View style={styles.draftSection}>
           <Text style={styles.draftSectionTitle}>
@@ -379,7 +444,9 @@ const LeadsScreen = () => {
                 syncing={draftsSyncing}
                 onOpen={() => openDraft(draft)}
                 onRetry={() => dispatch(retryLeadDraft(draft.draftId))}
-                onDiscard={() => dispatch(discardLeadDraft(draft.draftId))}
+                onDiscard={() =>
+                  confirmDiscard(draft.displayName, () => dispatch(discardLeadDraft(draft.draftId)))
+                }
               />
             ))}
         </View>
@@ -459,7 +526,7 @@ const LeadsScreen = () => {
               styles.listContent,
               // Drafts render in the header, so the list is only "empty" when there
               // is nothing at all to show — otherwise the centring fights the rows.
-              filteredDoctors.length === 0 && visibleDrafts.length === 0 && styles.listEmpty,
+              filteredDoctors.length === 0 && visibleDrafts.length === 0 && visibleUnfinished.length === 0 && styles.listEmpty,
             ]}
             showsVerticalScrollIndicator={false}
             refreshControl={
@@ -471,7 +538,7 @@ const LeadsScreen = () => {
             }
             ListHeaderComponent={listHeader}
             ListEmptyComponent={
-              visibleDrafts.length > 0 ? null : (
+              visibleDrafts.length > 0 || visibleUnfinished.length > 0 ? null : (
                 <View style={styles.emptyState}>
                   <Text style={styles.emptyText}>
                     {search ? 'No leads match your search.' : `No ${activeTab.toLowerCase()} leads yet. Add your first lead!`}
@@ -497,7 +564,7 @@ const LeadsScreen = () => {
               styles.listContent,
               // Drafts render in the header, so the list is only "empty" when there
               // is nothing at all to show — otherwise the centring fights the rows.
-              filteredDoctors.length === 0 && visibleDrafts.length === 0 && styles.listEmpty,
+              filteredDoctors.length === 0 && visibleDrafts.length === 0 && visibleUnfinished.length === 0 && styles.listEmpty,
             ]}
             showsVerticalScrollIndicator={false}
             refreshControl={
@@ -509,7 +576,7 @@ const LeadsScreen = () => {
             }
             ListHeaderComponent={listHeader}
             ListEmptyComponent={
-              visibleDrafts.length > 0 ? null : (
+              visibleDrafts.length > 0 || visibleUnfinished.length > 0 ? null : (
                 <View style={styles.emptyState}>
                   <Text style={styles.emptyText}>
                     {search ? 'No leads match your search.' : `No ${activeTab.toLowerCase()} leads yet. Add your first lead!`}
@@ -617,6 +684,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 12,
     marginBottom: 10,
+  },
+  unfinishedCard: {
+    backgroundColor: '#EEF2FF',
+    borderColor: '#D0D7F5',
   },
   draftCardPending: {
     backgroundColor: '#FDF6EC',

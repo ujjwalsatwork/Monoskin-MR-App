@@ -28,15 +28,18 @@ import dayjs from 'dayjs';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
+// Mirrors the ERP's ACTIVE leave types (shared/schema.ts ACTIVE_LEAVE_TYPE_KEYS +
+// LEAVE_TYPE_LABELS). The server no longer accepts 'annual' (removed from the enum)
+// or 'maternity' / 'paternity' (retired: 400 LEAVE_TYPE_NOT_OFFERED), so they are
+// not offered here. Festival Leave is credited to MRs only, 3 days a year; a request
+// beyond the balance is refused by the server with a message shown to the MR.
 const LEAVE_TYPES: { label: string; value: string }[] = [
-    { label: 'Casual Leave',       value: 'casual' },
-    { label: 'Sick Leave',         value: 'sick' },
-    { label: 'Annual Leave',       value: 'annual' },
-    { label: 'Maternity Leave',    value: 'maternity' },
-    { label: 'Paternity Leave',    value: 'paternity' },
-    { label: 'Unpaid Leave',       value: 'unpaid' },
-    { label: 'Compensatory Leave', value: 'compensatory' },
-    { label: 'Bereavement Leave',  value: 'bereavement' },
+    { label: 'Casual Leave',      value: 'casual' },
+    { label: 'Sick Leave',        value: 'sick' },
+    { label: 'Festival Leave',    value: 'festival' },
+    { label: 'Compensatory Off',  value: 'compensatory' },
+    { label: 'Bereavement Leave', value: 'bereavement' },
+    { label: 'Unpaid Leave',      value: 'unpaid' },
 ];
 
 const calcTotalDays = (start: Date | null, end: Date | null): number => {

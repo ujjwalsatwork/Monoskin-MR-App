@@ -3,6 +3,7 @@ import { AxiosError } from 'axios';
 import apiClient from '@/services/apiClient';
 import { ENDPOINTS } from '@/constants/endpoints';
 import { RootState } from '@/redux/store';
+import { pickServerMessage } from '@/services/apiError';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -37,14 +38,14 @@ interface LeaveState {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+// The ERP answers leave refusals with a code plus a sentence, e.g.
+// { error: 'LEAVE_BALANCE_EXCEEDED', message: 'Festival Leave of 4 day(s) exceeds…' }.
+// Show the sentence, never the code.
 const extractErrorMessage = (error: unknown, fallback: string): string => {
     const axiosError = error as AxiosError<{ error?: string; message?: string }>;
-    return (
-        axiosError.response?.data?.error ??
-        axiosError.response?.data?.message ??
-        axiosError.message ??
-        fallback
-    );
+    const data = axiosError.response?.data;
+    const fromServer = data && typeof data === 'object' ? pickServerMessage(data) : undefined;
+    return fromServer ?? axiosError.message ?? fallback;
 };
 
 const extractErrorStatus = (error: unknown): number | undefined =>

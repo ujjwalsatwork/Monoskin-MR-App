@@ -105,6 +105,14 @@ import {
   selectDraftOwnerId,
   selectLeadDrafts,
 } from '@/redux/slices/leadDraftSlice';
+import {
+  LEAD_NOW_REQUIRED_NOTE_PHARMACY,
+  leadRequiredFieldError,
+  leadRequiredFieldErrors,
+  normalizeLeadRequiredFields,
+  serverLeadFieldErrors,
+} from '@/utils/leadRequiredFields';
+import { useLeadFormAutosave } from '@/hooks/useLeadFormAutosave';
 
 /** See AddLeadScreen — well inside the 30s request timeout. */
 const SLOW_NETWORK_HINT_MS = 6000;
@@ -352,6 +360,41 @@ const CustomDoctorModal = ({ visible, initialData, onClose, onSave }: { visible:
   );
 };
 
+/* ─── Validation ─────────────────────────────────────────────────── */
+type FormFieldKey = 'prefix' | 'firstName' | 'name' | 'city' | 'pincode' | 'googleMapsUrl' | 'notes';
+type FieldErrors = Partial<Record<FormFieldKey, string>>;
+
+/** Required fields, in the order they appear on the form. */
+const PHARMACY_FIELD_ORDER: FormFieldKey[] = [
+  'prefix', 'firstName', 'name', 'city', 'pincode', 'googleMapsUrl', 'notes',
+];
+
+/**
+ * Every required field, checked top to bottom. A pharmacy lead's mandatory
+ * Google Maps Link and Notes use the ERP's own rules (utils/leadRequiredFields);
+ * Last Name and Clinic Name apply to doctor leads only.
+ */
+const validatePharmacyForm = (f: {
+  prefix: string; firstName: string; name: string; city: string; pincode: string;
+  googleMapsUrl: string; notes: string;
+}): FieldErrors => {
+  const checks: Record<FormFieldKey, () => string | null> = {
+    prefix: () => (f.prefix.trim() ? null : 'Prefix is required.'),
+    firstName: () => (f.firstName.trim() ? null : 'Pharmacist First Name is required.'),
+    name: () => (f.name.trim() ? null : 'Pharmacy Name is required.'),
+    city: () => (f.city.trim() ? null : 'City is required.'),
+    pincode: () => (f.pincode.trim() ? null : 'Pincode is required.'),
+    googleMapsUrl: () => leadRequiredFieldError('googleMapsUrl', f.googleMapsUrl),
+    notes: () => leadRequiredFieldError('notes', f.notes),
+  };
+  const out: FieldErrors = {};
+  for (const key of PHARMACY_FIELD_ORDER) {
+    const msg = checks[key]();
+    if (msg) { out[key] = msg; }
+  }
+  return out;
+};
+
 /* ─── Screen ─────────────────────────────────────────────────────── */
 const AddPharmacyLeadScreen = () => {
   const route = useRoute<AddPharmacyRouteProp>();
@@ -414,6 +457,35 @@ const AddPharmacyLeadScreen = () => {
   const [followUpDate, setFollowUpDate] = useState<Date | null>(
     seed?.nextFollowUp ? new Date(seed.nextFollowUp) : null
   );
+
+  // Mandatory-field messages shown under their inputs. A pharmacy lead needs the
+  // Google Maps Link and Notes (ERP shared/leadRequiredFields.ts); Last Name and
+  // Clinic Name apply to doctor leads only.
+  // Every required field is checked in on-screen order and its message shown
+  // directly under it; the form scrolls to the first one.
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
+  const scrollRef = useRef<ScrollView>(null);
+  const fieldY = useRef<Partial<Record<FormFieldKey, number>>>({});
+  const trackY = (...keys: FormFieldKey[]) => (e: { nativeEvent: { layout: { y: number } } }) => {
+    for (const k of keys) { fieldY.current[k] = e.nativeEvent.layout.y; }
+  };
+  const showFieldErrors = (errs: FieldErrors) => {
+    setFieldErrors(errs);
+    const first = PHARMACY_FIELD_ORDER.find(f => errs[f]);
+    const y = first ? fieldY.current[first] : undefined;
+    if (y != null) { scrollRef.current?.scrollTo({ y: Math.max(0, y - 16), animated: true }); }
+  };
+  const clearFieldError = (key: string) => {
+    if (!(key in fieldErrors)) { return; }
+    setFieldErrors(prev => {
+      const next = { ...prev };
+      delete next[key as FormFieldKey];
+      return next;
+    });
+  };
+
+  const editMissingRequired = !!editMode && !!leadData
+    && Object.keys(leadRequiredFieldErrors({ ...leadData, leadType: 'pharmacy' })).length > 0;
 
   const [showStage, setShowStage] = useState(false);
   const [showPriority, setShowPriority] = useState(false);
@@ -488,8 +560,44 @@ const AddPharmacyLeadScreen = () => {
 
   const [sameAsPhone, setSameAsPhone] = useState(false);
 
-  const set = (key: keyof typeof form) => (val: string) =>
+  const set = (key: keyof typeof form) => (val: string) => {
     setForm(prev => ({ ...prev, [key]: val }));
+    clearFieldError(key);
+  };
+
+  // Survive Android killing the app while the MR is in Maps / Instagram copying a
+  // link: the form is snapshotted locally and put back when this form reopens.
+  const { restoredAt, clear: clearAutosave } = useLeadFormAutosave({
+    leadType: 'pharmacy',
+    editLeadId: editMode ? leadData?.id : null,
+    draftId: draftId ?? null,
+    baseVersion: editMode ? (leadData?.updatedAt ?? null) : null,
+    state: {
+      form,
+      followUpDate: followUpDate ? followUpDate.toISOString() : null,
+      selectedDoctorIds,
+      customDoctors,
+      sameAsPhone,
+    },
+    displayName: (form.name || '').trim()
+      || [form.prefix, form.firstName, form.lastName].filter(Boolean).join(' ').trim()
+      || 'Untitled pharmacy lead',
+    code: editMode ? undefined : leadCodeRef.current,
+    onRestore: snap => {
+      const st = snap.state as any;
+      if (st.form && typeof st.form === 'object') { setForm(prev => ({ ...prev, ...st.form })); }
+      setFollowUpDate(st.followUpDate ? new Date(st.followUpDate) : null);
+      if (Array.isArray(st.selectedDoctorIds)) { setSelectedDoctorIds(st.selectedDoctorIds); }
+      if (Array.isArray(st.customDoctors)) { setCustomDoctors(st.customDoctors); }
+      setSameAsPhone(!!st.sameAsPhone);
+      if (!editMode && !openedDraft && snap.code) { leadCodeRef.current = snap.code; }
+    },
+  });
+
+  const startOver = async () => {
+    await clearAutosave();
+    navigation.replace('AddPharmacyLead', route.params);
+  };
 
   // Numeric-only, max 10 digits — keeps WhatsApp in sync with phone while the
   // "same as phone" option is enabled.
@@ -502,8 +610,10 @@ const AddPharmacyLeadScreen = () => {
     }));
   };
 
-  const setPincode = (val: string) =>
+  const setPincode = (val: string) => {
     setForm(prev => ({ ...prev, pincode: val.replace(/[^0-9]/g, '').slice(0, 6) }));
+    clearFieldError('pincode');
+  };
 
   const [showPrefix, setShowPrefix] = useState(false);
 
@@ -522,29 +632,15 @@ const AddPharmacyLeadScreen = () => {
   };
 
   const handleSave = async () => {
-    if (!form.prefix.trim()) {
-      showAlert('Validation Error', 'Prefix is required.');
+    const errors = validatePharmacyForm(form);
+    if (Object.keys(errors).length) {
+      showFieldErrors(errors);
       return;
     }
-    if (!form.firstName.trim()) {
-      showAlert('Validation Error', 'Pharmacist first name is required.');
-      return;
-    }
-    if (!form.name.trim()) {
-      showAlert('Validation Error', 'Pharmacy name is required.');
-      return;
-    }
-    if (!form.city.trim()) {
-      showAlert('Validation Error', 'City is required.');
-      return;
-    }
-    if (!form.pincode.trim()) {
-      showAlert('Validation Error', 'Pincode is required.');
-      return;
-    }
+    setFieldErrors({});
 
     const payload: Record<string, unknown> = {
-      ...form,
+      ...normalizeLeadRequiredFields(form),
       leadType: 'pharmacy',
       nextFollowUp: followUpDate ? followUpDate.toISOString().split('T')[0] : undefined,
       linkedDoctor: [
@@ -583,6 +679,7 @@ const AddPharmacyLeadScreen = () => {
         await apiClient.post('/leads', payload);
       }
 
+      await clearAutosave();
       if (openedDraft) { dispatch(discardLeadDraft(openedDraft.draftId)); }
       navigation.goBack();
     } catch (err: any) {
@@ -607,6 +704,8 @@ const AddPharmacyLeadScreen = () => {
               displayName,
             });
         await dispatch(saveLeadDraft(draft));
+        // The drafts queue now holds the full payload; the form snapshot is redundant.
+        await clearAutosave();
         // Informational, not an error: the work IS safe. Dismissing returns to the
         // Leads list, where the draft is now visible as a row.
         setAlertState({
@@ -618,6 +717,9 @@ const AddPharmacyLeadScreen = () => {
           onConfirm: () => navigation.goBack(),
         });
       } else {
+        // The server refused a mandatory field: put each message on its input too.
+        const serverFieldErrors = serverLeadFieldErrors(err);
+        if (serverFieldErrors) { showFieldErrors(serverFieldErrors); }
         showAlert(
           isRetriable(kind) ? 'Could not submit' : 'Error',
           messageForKind(kind, { queued: false, serverMessage, noun: 'lead' }),
@@ -647,10 +749,28 @@ const AddPharmacyLeadScreen = () => {
         keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 20}
       >
       <ScrollView
+        ref={scrollRef}
         contentContainerStyle={styles.scroll}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
+        {restoredAt != null && (
+          <View style={styles.restoredBanner}>
+            <Text style={styles.restoredText}>
+              Restored what you had entered ({formatRestoredAt(restoredAt)}).
+            </Text>
+            <TouchableOpacity onPress={startOver} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+              <Text style={styles.restoredAction}>Start over</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {editMissingRequired && (
+          <View style={styles.requiredNote}>
+            <Text style={styles.requiredNoteText}>{LEAD_NOW_REQUIRED_NOTE_PHARMACY}</Text>
+          </View>
+        )}
+
         {/* Section header */}
         <View style={styles.sectionHeader}>
           <InfoIcon width={16} height={16} />
@@ -658,7 +778,7 @@ const AddPharmacyLeadScreen = () => {
         </View>
 
         {/* Prefix dropdown */}
-        <Field label="Prefix *">
+        <Field label="Prefix *" error={fieldErrors.prefix} onLayout={trackY('prefix')}>
           <TouchableOpacity
             style={styles.dropdown}
             activeOpacity={0.8}
@@ -672,9 +792,9 @@ const AddPharmacyLeadScreen = () => {
         </Field>
 
         {/* Pharmacist First + Last name row */}
-        <View style={styles.row}>
+        <View style={styles.row} onLayout={trackY('firstName')}>
           <View style={styles.halfField}>
-            <Text style={styles.label}>Pharmacist First Name *</Text>
+            <Label text="Pharmacist First Name *" />
             <TextInput
               style={styles.input}
               placeholder="First name"
@@ -682,6 +802,7 @@ const AddPharmacyLeadScreen = () => {
               value={form.firstName}
               onChangeText={set('firstName')}
             />
+            {!!fieldErrors.firstName && <Text style={styles.errorText}>{fieldErrors.firstName}</Text>}
           </View>
           <View style={styles.halfField}>
             <Text style={styles.label}>Pharmacist Last Name</Text>
@@ -696,7 +817,7 @@ const AddPharmacyLeadScreen = () => {
         </View>
 
         {/* Pharmacy Name * */}
-        <Field label="Pharmacy Name *">
+        <Field label="Pharmacy Name *" error={fieldErrors.name} onLayout={trackY('name')}>
           <TextInput
             style={styles.input}
             placeholder="Pharmacy name"
@@ -707,14 +828,17 @@ const AddPharmacyLeadScreen = () => {
         </Field>
 
         {/* State → City dependent dropdowns */}
-        <StateCitySelector
-          stateValue={form.state}
-          cityValue={form.city}
-          onStateChange={set('state')}
-          onCityChange={set('city')}
-          stateLabel="State"
-          cityLabel="City *"
-        />
+        <View onLayout={trackY('city')}>
+          <StateCitySelector
+            stateValue={form.state}
+            cityValue={form.city}
+            onStateChange={set('state')}
+            onCityChange={set('city')}
+            stateLabel="State"
+            cityLabel="City *"
+          />
+          {!!fieldErrors.city && <Text style={[styles.errorText, styles.errorAfterSelector]}>{fieldErrors.city}</Text>}
+        </View>
 
         {/* Area / Locality */}
         <Field label="Area / Locality">
@@ -741,7 +865,7 @@ const AddPharmacyLeadScreen = () => {
         </Field>
 
         {/* Pincode */}
-        <Field label="Pincode *">
+        <Field label="Pincode *" error={fieldErrors.pincode} onLayout={trackY('pincode')}>
           <TextInput
             style={styles.input}
             placeholder="6-digit pincode"
@@ -754,18 +878,19 @@ const AddPharmacyLeadScreen = () => {
         </Field>
 
         {/* Google Maps Link */}
-        <Field label="Google Maps Link">
+        <Field label="Google Maps Link *" error={fieldErrors.googleMapsUrl} onLayout={trackY('googleMapsUrl')}>
           <TextInput
             style={styles.input}
-            placeholder="Paste the Google Maps URL"
+            placeholder="Paste the Google Maps share link"
             placeholderTextColor={COLORS.textMuted}
             autoCapitalize="none"
+            autoCorrect={false}
             keyboardType="url"
             value={form.googleMapsUrl}
             onChangeText={set('googleMapsUrl')}
           />
           <Text style={styles.helperText}>
-            Carried to the Doctor/Pharmacy location map on conversion.
+            In Google Maps tap Share → Copy link (maps.app.goo.gl/… or google.com/maps/…). Carried to the Doctor/Pharmacy location map on conversion.
           </Text>
         </Field>
 
@@ -966,10 +1091,10 @@ const AddPharmacyLeadScreen = () => {
         </Field>
 
         {/* Notes */}
-        <Field label="Notes">
+        <Field label="Notes *" error={fieldErrors.notes} onLayout={trackY('notes')}>
           <TextInput
             style={[styles.input, styles.notesInput]}
-            placeholder="Additional notes about this lead..."
+            placeholder="At least 10 characters about this lead..."
             placeholderTextColor={COLORS.textMuted}
             multiline
             textAlignVertical="top"
@@ -1139,12 +1264,37 @@ const AddPharmacyLeadScreen = () => {
 };
 
 /* ─── Field wrapper ──────────────────────────────────────────────── */
-const Field = ({ label, children }: { label: string; children: React.ReactNode }) => (
-  <View style={styles.fieldGroup}>
-    <Text style={styles.label}>{label}</Text>
+/** A label whose trailing " *" (required) is drawn as a red asterisk. */
+const Label = ({ text }: { text: string }) => {
+  const required = text.endsWith(' *');
+  return (
+    <Text style={styles.label}>
+      {required ? text.slice(0, -2) : text}
+      {required && <Text style={styles.requiredStar}> *</Text>}
+    </Text>
+  );
+};
+
+const Field = ({ label, error, onLayout, children }: {
+  label: string;
+  error?: string;
+  onLayout?: (e: any) => void;
+  children: React.ReactNode;
+}) => (
+  <View style={styles.fieldGroup} onLayout={onLayout}>
+    <Label text={label} />
     {children}
+    {!!error && <Text style={styles.errorText}>{error}</Text>}
   </View>
 );
+
+const formatRestoredAt = (ts: number): string => {
+  const d = new Date(ts);
+  const time = d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === new Date().toDateString()
+    ? `saved ${time}`
+    : `saved ${d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}, ${time}`;
+};
 
 /* ─── Styles ─────────────────────────────────────────────────────── */
 const styles = StyleSheet.create({
@@ -1234,6 +1384,60 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.family.regular,
     color: COLORS.textMuted,
     marginTop: 6,
+  },
+  requiredStar: {
+    color: '#DC2626',
+    fontFamily: FONTS.family.bold,
+  },
+  errorAfterSelector: {
+    marginTop: -12,
+    marginBottom: 12,
+  },
+  errorText: {
+    fontSize: FONTS.size.sm,
+    fontFamily: FONTS.family.regular,
+    color: '#DC2626',
+    marginTop: 4,
+    paddingHorizontal: 4,
+  },
+  restoredBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    backgroundColor: '#EEF2FF',
+    borderColor: '#D0D7F5',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 16,
+  },
+  restoredText: {
+    flex: 1,
+    fontSize: FONTS.size.sm,
+    fontFamily: FONTS.family.medium,
+    color: COLORS.buttonBlue,
+  },
+  restoredAction: {
+    fontSize: FONTS.size.sm,
+    fontFamily: FONTS.family.bold,
+    color: COLORS.buttonBlue,
+  },
+  requiredNote: {
+    backgroundColor: '#FFF7ED',
+    borderColor: '#FED7AA',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 16,
+  },
+  requiredNoteText: {
+    fontSize: FONTS.size.sm,
+    fontFamily: FONTS.family.regular,
+    color: '#9A3412',
+    lineHeight: 20,
   },
 
   sameAsPhoneRow: {

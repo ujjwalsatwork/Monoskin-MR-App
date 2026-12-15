@@ -3,6 +3,11 @@ import {
     clearAllLeadDrafts,
     purgeExpiredLeadDrafts,
 } from './leadDraftStorage';
+import {
+    LEAD_FORM_AUTOSAVE_KEY,
+    clearAllLeadForms,
+    purgeExpiredLeadForms,
+} from './leadFormAutosave';
 import { VISIT_REPORT_KEY, clearVisitReport } from './visitReportStorage';
 import { VISIT_SESSION_KEY, clearVisitSession } from './visitSessionStorage';
 import { destroySecureStores } from './secureStorage';
@@ -21,10 +26,11 @@ import { destroySecureStores } from './secureStorage';
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Every key this app owns in local storage. The wipe list must stay exhaustive. */
-const ALL_LOCAL_KEYS = [LEAD_DRAFTS_KEY, VISIT_SESSION_KEY, VISIT_REPORT_KEY];
+const ALL_LOCAL_KEYS = [LEAD_DRAFTS_KEY, LEAD_FORM_AUTOSAVE_KEY, VISIT_SESSION_KEY, VISIT_REPORT_KEY];
 
 export interface RetentionSweepResult {
     expiredDrafts: number;
+    expiredLeadForms: number;
 }
 
 /**
@@ -37,12 +43,18 @@ export interface RetentionSweepResult {
  * report carries its own 24-hour window inside `visitReportStorage`.
  */
 export const runRetentionSweep = async (): Promise<RetentionSweepResult> => {
+    const result: RetentionSweepResult = { expiredDrafts: 0, expiredLeadForms: 0 };
     try {
-        return { expiredDrafts: await purgeExpiredLeadDrafts() };
+        result.expiredDrafts = await purgeExpiredLeadDrafts();
     } catch (err) {
-        console.log('🚀 ~ runRetentionSweep ~ error:', err);
-        return { expiredDrafts: 0 };
+        console.log('🚀 ~ runRetentionSweep ~ drafts error:', err);
     }
+    try {
+        result.expiredLeadForms = await purgeExpiredLeadForms();
+    } catch (err) {
+        console.log('🚀 ~ runRetentionSweep ~ lead forms error:', err);
+    }
+    return result;
 };
 
 /**
@@ -55,6 +67,7 @@ export const runRetentionSweep = async (): Promise<RetentionSweepResult> => {
  */
 export const clearAllLocalData = async (): Promise<void> => {
     await clearAllLeadDrafts();
+    await clearAllLeadForms();
     await clearVisitSession();
     await clearVisitReport();
     // Belt and braces: drop the raw keys as well as the key material, so a store
