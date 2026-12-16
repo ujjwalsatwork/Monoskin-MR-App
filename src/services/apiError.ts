@@ -103,10 +103,21 @@ export const extractServerMessage = (err: unknown): string | undefined => {
         return trimmed && !trimmed.startsWith('<') ? trimmed : undefined;
     }
     if (!data || typeof data !== 'object') { return undefined; }
-    const value = data.error ?? data.message;
-    if (typeof value !== 'string') { return undefined; }
-    const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
+    return pickServerMessage(data);
+};
+
+/**
+ * Newer ERP errors are coded: `{ error: "LEAD_REQUIRED_FIELDS", message: "Clinic
+ * Name is required." }`. The code is for programs, the message is for people, so
+ * when `error` is a bare UPPER_SNAKE code and a message exists, show the message.
+ * Older errors still put the human text in `error`, and keep working unchanged.
+ */
+export const pickServerMessage = (data: { error?: unknown; message?: unknown }): string | undefined => {
+    const clean = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    const error = clean(data.error);
+    const message = clean(data.message);
+    if (error && message && /^[A-Z][A-Z0-9_]+$/.test(error)) { return message; }
+    return error ?? message;
 };
 
 /**

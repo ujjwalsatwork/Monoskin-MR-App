@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
     View,
     Text,
@@ -16,7 +16,7 @@ import MapView, { Marker } from 'react-native-maps';
 import dayjs from 'dayjs';
 import Header from '@/components/common/Header';
 import { InfoIcon, CheckInIcon, CheckOutIcon, VisitsIcon, CheckCircleIcon, QuickStatsCalendar, QuickStatsCompleted } from '@/assets/images';
-import { useNavigation, useFocusEffect } from '@react-navigation/native';
+import { useNavigation, useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { AppStackParamList } from '@/navigation/types';
 import { useDispatch, useSelector } from 'react-redux';
@@ -38,6 +38,13 @@ Geolocation.setRNConfiguration({
     authorizationLevel: 'whenInUse',
     locationProvider: 'auto',
 });
+
+/**
+ * Reuse a GPS fix this recent when the MR comes back to Home, instead of waking the
+ * GPS radio (plus a reverse-geocode request) on every tab switch. Pull-to-refresh
+ * always takes a fresh fix.
+ */
+const LOCATION_REUSE_MS = 60 * 1000;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -87,6 +94,13 @@ const AttendanceScreen = () => {
     const [locationError, setLocationError] = useState('');
     const [locationFetching, setLocationFetching] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
+    // Battery: when the last GPS fix landed. Returning to this tab within
+    // LOCATION_REUSE_MS reuses it instead of powering up GPS again.
+    const lastFixAt = useRef(0);
+    // Home is the first tab and stays mounted under every other tab. The map's
+    // live "my location" dot keeps a continuous high-accuracy GPS request open for
+    // as long as it is enabled, so it is only enabled while Home is on screen.
+    const isFocused = useIsFocused();
 
     const navigation = useNavigation<NativeStackNavigationProp<AppStackParamList>>();
     const dispatch = useDispatch<AppDispatch>();
@@ -133,6 +147,7 @@ const AttendanceScreen = () => {
             const lat = position.coords.latitude;
             const long = position.coords.longitude;
             setLocation({ lat, long });
+            lastFixAt.current = Date.now();
             setLocationFetching(false);
             setLocationError('');
             const addr = await reverseGeocode(lat, long);
@@ -168,9 +183,6 @@ const AttendanceScreen = () => {
         );
     }, []);
 
-    useEffect(() => {
-        fetchLocation();
-    }, [fetchLocation]);
 
     const refetchAll = useCallback(async () => {
         await Promise.all([
@@ -179,14 +191,13 @@ const AttendanceScreen = () => {
         ]);
     }, [dispatch]);
 
-    // Fetch today's attendance state
-    useEffect(() => {
-        refetchAll();
-    }, [refetchAll]);
-
+    // Runs on first mount too (a screen is focused when it mounts), so there is no
+    // separate mount effect: that used to fire every GPS fix + geocode twice on launch.
     useFocusEffect(
         useCallback(() => {
-            fetchLocation();
+            if (Date.now() - lastFixAt.current > LOCATION_REUSE_MS) {
+                fetchLocation();
+            }
             refetchAll();
         }, [fetchLocation, refetchAll]),
     );
@@ -318,7 +329,7 @@ const AttendanceScreen = () => {
                         {location ? (
                             <MapView
                                 style={styles.map}
-                                showsUserLocation={true}
+                                showsUserLocation={isFocused}
                                 region={{
                                     latitude: location.lat,
                                     longitude: location.long,

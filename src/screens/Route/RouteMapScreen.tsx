@@ -19,7 +19,7 @@ import {
 } from '@/assets/images';
 import BackArrowIcon from '@/assets/images/BackArrowIcon.svg';
 import MapPinOutlineIcon from '@/assets/images/MapPinOutlineIcon.svg';
-import { useNavigation, useRoute, RouteProp } from '@react-navigation/native';
+import { useNavigation, useRoute, RouteProp, useIsFocused } from '@react-navigation/native';
 import { AppStackParamList } from '@/navigation/types';
 import Config from 'react-native-config';
 
@@ -129,6 +129,8 @@ async function fetchRoutePolyline(
 const RouteMapScreen = () => {
   const navigation = useNavigation();
   const route = useRoute<RouteMapScreenRouteProp>();
+  // Battery: the live location dot holds GPS open; only while this map is on screen.
+  const isFocused = useIsFocused();
   const { routeData } = route.params;
 
   const mapRef = useRef<MapView>(null);
@@ -235,7 +237,7 @@ const RouteMapScreen = () => {
         ref={mapRef}
         style={styles.map}
         mapType={mapType}
-        showsUserLocation
+        showsUserLocation={isFocused}
         followsUserLocation={false}
         initialRegion={{
           latitude: origin.lat,

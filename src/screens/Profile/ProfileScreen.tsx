@@ -14,7 +14,7 @@ import {
 import Config from 'react-native-config';
 import dayjs from 'dayjs';
 import { useDispatch, useSelector } from 'react-redux';
-import { useNavigation, useFocusEffect } from '@react-navigation/native';
+import { useNavigation, useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { AppStackParamList } from '@/navigation/types';
 import { COLORS } from '@/constants/colors';
@@ -228,6 +228,10 @@ const ProfileScreen = () => {
     }, [dispatch]),
   );
 
+  // Battery: the 1-second break clock only ticks while Profile is on screen. The
+  // elapsed time is computed from the break's start, so it is exact again the
+  // moment the MR comes back.
+  const isFocused = useIsFocused();
   useEffect(() => {
     if (!activeBreak) {
       setBreakElapsed(0);
@@ -236,9 +240,10 @@ const ProfileScreen = () => {
     const start = dayjs(activeBreak.breakStart);
     const tick = () => setBreakElapsed(dayjs().diff(start, 'second'));
     tick();
+    if (!isFocused) { return; }
     const interval = setInterval(tick, 1000);
     return () => clearInterval(interval);
-  }, [activeBreak]);
+  }, [activeBreak, isFocused]);
 
   const handleStartBreak = useCallback(async () => {
     if (!currentSession) return;

@@ -105,6 +105,14 @@ import {
   selectDraftOwnerId,
   selectLeadDrafts,
 } from '@/redux/slices/leadDraftSlice';
+import {
+  LEAD_NOW_REQUIRED_NOTE,
+  leadRequiredFieldError,
+  leadRequiredFieldErrors,
+  normalizeLeadRequiredFields,
+  serverLeadFieldErrors,
+} from '@/utils/leadRequiredFields';
+import { useLeadFormAutosave } from '@/hooks/useLeadFormAutosave';
 
 /**
  * How long the MR waits before the button admits the network is struggling.
@@ -357,6 +365,47 @@ const CustomPharmacyModal = ({ visible, initialData, onClose, onSave }: { visibl
   );
 };
 
+/* ─── Validation ─────────────────────────────────────────────────── */
+type FormFieldKey =
+  | 'prefix' | 'firstName' | 'lastName' | 'designation' | 'clinic'
+  | 'city' | 'pincode' | 'googleMapsUrl' | 'source' | 'notes';
+type FieldErrors = Partial<Record<FormFieldKey, string>>;
+
+/** Required fields, in the order they appear on the form. */
+const DOCTOR_FIELD_ORDER: FormFieldKey[] = [
+  'prefix', 'firstName', 'lastName', 'designation', 'clinic',
+  'city', 'pincode', 'googleMapsUrl', 'source', 'notes',
+];
+
+/**
+ * Every required field, checked top to bottom, so the MR sees each problem under
+ * its own field in the order they fill the form. Last Name, Clinic Name, Google
+ * Maps Link and Notes use the ERP's own rules (utils/leadRequiredFields).
+ */
+const validateDoctorForm = (f: {
+  prefix: string; firstName: string; lastName: string; designation: string; clinic: string;
+  city: string; pincode: string; googleMapsUrl: string; source: string; notes: string;
+}): FieldErrors => {
+  const checks: Record<FormFieldKey, () => string | null> = {
+    prefix: () => (f.prefix.trim() ? null : 'Prefix is required.'),
+    firstName: () => (f.firstName.trim() ? null : 'First Name is required.'),
+    lastName: () => leadRequiredFieldError('lastName', f.lastName),
+    designation: () => (f.designation.trim() ? null : 'Designation is required.'),
+    clinic: () => leadRequiredFieldError('clinic', f.clinic),
+    city: () => (f.city.trim() ? null : 'City is required.'),
+    pincode: () => (f.pincode.trim() ? null : 'Pincode is required.'),
+    googleMapsUrl: () => leadRequiredFieldError('googleMapsUrl', f.googleMapsUrl),
+    source: () => (f.source.trim() ? null : 'Source is required.'),
+    notes: () => leadRequiredFieldError('notes', f.notes),
+  };
+  const out: FieldErrors = {};
+  for (const key of DOCTOR_FIELD_ORDER) {
+    const msg = checks[key]();
+    if (msg) { out[key] = msg; }
+  }
+  return out;
+};
+
 /* ─── Screen ─────────────────────────────────────────────────────── */
 const AddLeadScreen = () => {
   const route = useRoute<AddDoctorRouteProp>();
@@ -433,6 +482,35 @@ const AddLeadScreen = () => {
     seed?.nextFollowUp ? new Date(seed.nextFollowUp) : null
   );
 
+  // Required-field messages, shown directly under each field. Every required field
+  // is checked in the order it appears on screen, so the messages read top to
+  // bottom and the form scrolls to the first one. Cleared per field as it is fixed.
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
+  const scrollRef = useRef<ScrollView>(null);
+  const fieldY = useRef<Partial<Record<FormFieldKey, number>>>({});
+  const trackY = (...keys: FormFieldKey[]) => (e: { nativeEvent: { layout: { y: number } } }) => {
+    for (const k of keys) { fieldY.current[k] = e.nativeEvent.layout.y; }
+  };
+  const showFieldErrors = (errs: FieldErrors) => {
+    setFieldErrors(errs);
+    const first = DOCTOR_FIELD_ORDER.find(f => errs[f]);
+    const y = first ? fieldY.current[first] : undefined;
+    if (y != null) { scrollRef.current?.scrollTo({ y: Math.max(0, y - 16), animated: true }); }
+  };
+  const clearFieldError = (key: string) => {
+    if (!(key in fieldErrors)) { return; }
+    setFieldErrors(prev => {
+      const next = { ...prev };
+      delete next[key as FormFieldKey];
+      return next;
+    });
+  };
+
+  // An existing lead saved before the four fields became mandatory: say so up
+  // front, rather than letting the first Save attempt be a surprise.
+  const editMissingRequired = !!editMode && !!leadData
+    && Object.keys(leadRequiredFieldErrors({ ...leadData, leadType: 'doctor' })).length > 0;
+
   const [showStage, setShowStage] = useState(false);
   const [showPriority, setShowPriority] = useState(false);
   const [showSource, setShowSource] = useState(false);
@@ -501,10 +579,47 @@ const AddLeadScreen = () => {
   }, [editMode, leadData]);
 
 
-  const set = (key: keyof typeof form) => (val: string) =>
+  const set = (key: keyof typeof form) => (val: string) => {
     setForm(prev => ({ ...prev, [key]: val }));
+    clearFieldError(key);
+  };
 
   const [sameAsPhone, setSameAsPhone] = useState(false);
+
+  // Survive Android killing the app while the MR is in Maps / Instagram copying a
+  // link: the form is snapshotted locally and put back when this form reopens.
+  const { restoredAt, clear: clearAutosave } = useLeadFormAutosave({
+    leadType: 'doctor',
+    editLeadId: editMode ? leadData?.id : null,
+    draftId: draftId ?? null,
+    baseVersion: editMode ? (leadData?.updatedAt ?? null) : null,
+    state: {
+      form,
+      followUpDate: followUpDate ? followUpDate.toISOString() : null,
+      selectedPharmacyIds,
+      customPharmacies,
+      sameAsPhone,
+    },
+    displayName: [form.prefix, form.firstName, form.lastName].filter(Boolean).join(' ').trim()
+      || 'Untitled doctor lead',
+    code: editMode ? undefined : leadCodeRef.current,
+    onRestore: snap => {
+      const st = snap.state as any;
+      if (st.form && typeof st.form === 'object') { setForm(prev => ({ ...prev, ...st.form })); }
+      setFollowUpDate(st.followUpDate ? new Date(st.followUpDate) : null);
+      if (Array.isArray(st.selectedPharmacyIds)) { setSelectedPharmacyIds(st.selectedPharmacyIds); }
+      if (Array.isArray(st.customPharmacies)) { setCustomPharmacies(st.customPharmacies); }
+      setSameAsPhone(!!st.sameAsPhone);
+      // A brand-new lead keeps the code it was given before the app was killed, so a
+      // submit that may already have reached the server is not filed twice.
+      if (!editMode && !openedDraft && snap.code) { leadCodeRef.current = snap.code; }
+    },
+  });
+
+  const startOver = async () => {
+    await clearAutosave();
+    navigation.replace('AddDoctorLead', route.params);
+  };
 
   const setPhoneNumber = (key: 'phone' | 'whatsappNumber' | 'receptionistPhone' | 'nearbyChemistPhone') => (val: string) => {
     // Allow only numeric digits and limit to 10 characters
@@ -525,8 +640,10 @@ const AddLeadScreen = () => {
     });
   };
 
-  const setPincode = (val: string) =>
+  const setPincode = (val: string) => {
     setForm(prev => ({ ...prev, pincode: val.replace(/[^0-9]/g, '').slice(0, 6) }));
+    clearFieldError('pincode');
+  };
 
   const [showPrefix, setShowPrefix] = useState(false);
 
@@ -536,30 +653,12 @@ const AddLeadScreen = () => {
   };
 
   const handleSave = async () => {
-    if (!form.prefix.trim()) {
-      showAlert('Validation Error', 'Prefix is required.');
+    const errors = validateDoctorForm(form);
+    if (Object.keys(errors).length) {
+      showFieldErrors(errors);
       return;
     }
-    if (!form.firstName.trim()) {
-      showAlert('Validation Error', 'First name is required.');
-      return;
-    }
-    if (!form.designation.trim()) {
-      showAlert('Validation Error', 'Designation is required.');
-      return;
-    }
-    if (!form.city.trim()) {
-      showAlert('Validation Error', 'City is required.');
-      return;
-    }
-    if (!form.pincode.trim()) {
-      showAlert('Validation Error', 'Pincode is required.');
-      return;
-    }
-    if (!form.source.trim()) {
-      showAlert('Validation Error', 'Source is required.');
-      return;
-    }
+    setFieldErrors({});
 
     // Convert date to YYYY-MM-DD format in local timezone
     const formatDateToISO = (date: Date | null): string | undefined => {
@@ -571,7 +670,7 @@ const AddLeadScreen = () => {
     };
 
     const payload: Record<string, unknown> = {
-      ...form,
+      ...normalizeLeadRequiredFields(form),
       leadType: 'doctor',
       nextFollowUp: formatDateToISO(followUpDate),
       linkedPharmacy: [
@@ -611,6 +710,7 @@ const AddLeadScreen = () => {
       }
 
       // The submission landed, so any local copy of it is now redundant.
+      await clearAutosave();
       if (openedDraft) { dispatch(discardLeadDraft(openedDraft.draftId)); }
       navigation.goBack();
     } catch (err: any) {
@@ -634,6 +734,8 @@ const AddLeadScreen = () => {
               displayName,
             });
         await dispatch(saveLeadDraft(draft));
+        // The drafts queue now holds the full payload; the form snapshot is redundant.
+        await clearAutosave();
         // Informational, not an error: the work IS safe. A red error dialog here
         // teaches MRs to panic and resubmit, which is the habit that created
         // duplicates in the first place. Dismissing returns to the Leads list,
@@ -647,6 +749,9 @@ const AddLeadScreen = () => {
           onConfirm: () => navigation.goBack(),
         });
       } else {
+        // The server refused a mandatory field: put each message on its input too.
+        const serverFieldErrors = serverLeadFieldErrors(err);
+        if (serverFieldErrors) { showFieldErrors(serverFieldErrors); }
         showAlert(
           isRetriable(kind) ? 'Could not submit' : 'Error',
           messageForKind(kind, { queued: false, serverMessage, noun: 'lead' }),
@@ -676,10 +781,28 @@ const AddLeadScreen = () => {
         keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 20}
       >
       <ScrollView
+        ref={scrollRef}
         contentContainerStyle={styles.scroll}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
+        {restoredAt != null && (
+          <View style={styles.restoredBanner}>
+            <Text style={styles.restoredText}>
+              Restored what you had entered ({formatRestoredAt(restoredAt)}).
+            </Text>
+            <TouchableOpacity onPress={startOver} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+              <Text style={styles.restoredAction}>Start over</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {editMissingRequired && (
+          <View style={styles.requiredNote}>
+            <Text style={styles.requiredNoteText}>{LEAD_NOW_REQUIRED_NOTE}</Text>
+          </View>
+        )}
+
         {/* Section header */}
         <View style={styles.sectionHeader}>
           <InfoIcon width={16} height={16} />
@@ -687,7 +810,7 @@ const AddLeadScreen = () => {
         </View>
 
         {/* Prefix dropdown */}
-        <Field label="Prefix *">
+        <Field label="Prefix *" error={fieldErrors.prefix} onLayout={trackY('prefix')}>
           <TouchableOpacity
             style={styles.dropdown}
             activeOpacity={0.8}
@@ -701,9 +824,9 @@ const AddLeadScreen = () => {
         </Field>
 
         {/* First + Last name row */}
-        <View style={styles.row}>
+        <View style={styles.row} onLayout={trackY('firstName', 'lastName')}>
           <View style={styles.halfField}>
-            <Text style={styles.label}>First Name *</Text>
+            <Label text="First Name *" />
             <TextInput
               style={styles.input}
               placeholder="First name"
@@ -711,9 +834,10 @@ const AddLeadScreen = () => {
               value={form.firstName}
               onChangeText={set('firstName')}
             />
+            {!!fieldErrors.firstName && <Text style={styles.errorText}>{fieldErrors.firstName}</Text>}
           </View>
           <View style={styles.halfField}>
-            <Text style={styles.label}>Last Name</Text>
+            <Label text="Last Name *" />
             <TextInput
               style={styles.input}
               placeholder="Last name"
@@ -721,13 +845,14 @@ const AddLeadScreen = () => {
               value={form.lastName}
               onChangeText={set('lastName')}
             />
+            {!!fieldErrors.lastName && <Text style={styles.errorText}>{fieldErrors.lastName}</Text>}
           </View>
         </View>
 
         {/* Designation + Specialization row */}
-        <View style={styles.row}>
+        <View style={styles.row} onLayout={trackY('designation')}>
           <View style={styles.halfField}>
-            <Text style={styles.label}>Designation *</Text>
+            <Label text="Designation *" />
             <TextInput
               style={styles.input}
               placeholder="e.g. Dermatologist"
@@ -735,6 +860,7 @@ const AddLeadScreen = () => {
               value={form.designation}
               onChangeText={set('designation')}
             />
+            {!!fieldErrors.designation && <Text style={styles.errorText}>{fieldErrors.designation}</Text>}
           </View>
           <View style={styles.halfField}>
             <Text style={styles.label}>Specialization</Text>
@@ -749,7 +875,7 @@ const AddLeadScreen = () => {
         </View>
 
         {/* Clinic Name */}
-        <Field label="Clinic Name">
+        <Field label="Clinic Name *" error={fieldErrors.clinic} onLayout={trackY('clinic')}>
           <TextInput
             style={styles.input}
             placeholder="Clinic / Hospital"
@@ -771,14 +897,17 @@ const AddLeadScreen = () => {
         </Field>
 
         {/* State → City dependent dropdowns */}
-        <StateCitySelector
-          stateValue={form.state}
-          cityValue={form.city}
-          onStateChange={set('state')}
-          onCityChange={set('city')}
-          stateLabel="State"
-          cityLabel="City *"
-        />
+        <View onLayout={trackY('city')}>
+          <StateCitySelector
+            stateValue={form.state}
+            cityValue={form.city}
+            onStateChange={set('state')}
+            onCityChange={set('city')}
+            stateLabel="State"
+            cityLabel="City *"
+          />
+          {!!fieldErrors.city && <Text style={[styles.errorText, styles.errorAfterSelector]}>{fieldErrors.city}</Text>}
+        </View>
 
         {/* Area / Locality */}
         <Field label="Area / Locality">
@@ -805,7 +934,7 @@ const AddLeadScreen = () => {
         </Field>
 
         {/* Pincode */}
-        <Field label="Pincode *">
+        <Field label="Pincode *" error={fieldErrors.pincode} onLayout={trackY('pincode')}>
           <TextInput
             style={styles.input}
             placeholder="6-digit pincode"
@@ -818,18 +947,19 @@ const AddLeadScreen = () => {
         </Field>
 
         {/* Google Maps Link */}
-        <Field label="Google Maps Link">
+        <Field label="Google Maps Link *" error={fieldErrors.googleMapsUrl} onLayout={trackY('googleMapsUrl')}>
           <TextInput
             style={styles.input}
-            placeholder="Paste the Google Maps URL"
+            placeholder="Paste the Google Maps share link"
             placeholderTextColor={COLORS.textMuted}
             autoCapitalize="none"
+            autoCorrect={false}
             keyboardType="url"
             value={form.googleMapsUrl}
             onChangeText={set('googleMapsUrl')}
           />
           <Text style={styles.helperText}>
-            Carried to the Doctor/Pharmacy location map on conversion.
+            In Google Maps tap Share → Copy link (maps.app.goo.gl/… or google.com/maps/…). Carried to the Doctor/Pharmacy location map on conversion.
           </Text>
         </Field>
 
@@ -1003,7 +1133,7 @@ const AddLeadScreen = () => {
         </Field>
 
         {/* Source dropdown */}
-        <Field label="Source *">
+        <Field label="Source *" error={fieldErrors.source} onLayout={trackY('source')}>
           <TouchableOpacity
             style={styles.dropdown}
             activeOpacity={0.8}
@@ -1031,10 +1161,10 @@ const AddLeadScreen = () => {
         </Field>
 
         {/* Notes */}
-        <Field label="Notes">
+        <Field label="Notes *" error={fieldErrors.notes} onLayout={trackY('notes')}>
           <TextInput
             style={[styles.input, styles.notesInput]}
-            placeholder="Additional notes about this lead..."
+            placeholder="At least 10 characters about this lead..."
             placeholderTextColor={COLORS.textMuted}
             multiline
             textAlignVertical="top"
@@ -1204,12 +1334,37 @@ const AddLeadScreen = () => {
 };
 
 /* ─── Field wrapper ──────────────────────────────────────────────── */
-const Field = ({ label, children }: { label: string; children: React.ReactNode }) => (
-  <View style={styles.fieldGroup}>
-    <Text style={styles.label}>{label}</Text>
+/** A label whose trailing " *" (required) is drawn as a red asterisk. */
+const Label = ({ text }: { text: string }) => {
+  const required = text.endsWith(' *');
+  return (
+    <Text style={styles.label}>
+      {required ? text.slice(0, -2) : text}
+      {required && <Text style={styles.requiredStar}> *</Text>}
+    </Text>
+  );
+};
+
+const Field = ({ label, error, onLayout, children }: {
+  label: string;
+  error?: string;
+  onLayout?: (e: any) => void;
+  children: React.ReactNode;
+}) => (
+  <View style={styles.fieldGroup} onLayout={onLayout}>
+    <Label text={label} />
     {children}
+    {!!error && <Text style={styles.errorText}>{error}</Text>}
   </View>
 );
+
+const formatRestoredAt = (ts: number): string => {
+  const d = new Date(ts);
+  const time = d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === new Date().toDateString()
+    ? `saved ${time}`
+    : `saved ${d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}, ${time}`;
+};
 
 /* ─── Styles ─────────────────────────────────────────────────────── */
 const styles = StyleSheet.create({
@@ -1299,6 +1454,60 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.family.regular,
     color: COLORS.textMuted,
     marginTop: 6,
+  },
+  requiredStar: {
+    color: '#DC2626',
+    fontFamily: FONTS.family.bold,
+  },
+  errorAfterSelector: {
+    marginTop: -12,
+    marginBottom: 12,
+  },
+  errorText: {
+    fontSize: FONTS.size.sm,
+    fontFamily: FONTS.family.regular,
+    color: '#DC2626',
+    marginTop: 4,
+    paddingHorizontal: 4,
+  },
+  restoredBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    backgroundColor: '#EEF2FF',
+    borderColor: '#D0D7F5',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 16,
+  },
+  restoredText: {
+    flex: 1,
+    fontSize: FONTS.size.sm,
+    fontFamily: FONTS.family.medium,
+    color: COLORS.buttonBlue,
+  },
+  restoredAction: {
+    fontSize: FONTS.size.sm,
+    fontFamily: FONTS.family.bold,
+    color: COLORS.buttonBlue,
+  },
+  requiredNote: {
+    backgroundColor: '#FFF7ED',
+    borderColor: '#FED7AA',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 16,
+  },
+  requiredNoteText: {
+    fontSize: FONTS.size.sm,
+    fontFamily: FONTS.family.regular,
+    color: '#9A3412',
+    lineHeight: 20,
   },
 
   sameAsPhoneRow: {
